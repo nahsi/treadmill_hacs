@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -60,14 +61,15 @@ class Services:
         return None
 
 
-def fs_frame(*payload):
-    return bytearray(p.fitshow_frame(bytes(payload)))
+def fs_frame(*payload, dialect=p.FITSHOW_STANDARD):
+    return bytearray(p.fitshow_frame(bytes(payload), dialect))
 
 
 class FakeFitShowClient:
     """FitShow treadmill that also sends FTMS data but refuses FTMS control."""
 
-    def __init__(self):
+    def __init__(self, dialect=p.FITSHOW_STANDARD):
+        self.dialect = dialect
         self.fs_write = Char(p.uuid16(0xFFF2), ("write-without-response",))
         self.fs_notify = Char(p.uuid16(0xFFF1))
         self.cp = Char(p.FTMS_CONTROL_POINT, ("write", "indicate"))
@@ -77,6 +79,8 @@ class FakeFitShowClient:
         ])
         self.handlers = {}
         self.writes = []
+        self.fs_write_times = []
+        self.lost = 0  # frames that will not reach the treadmill
         self.is_connected = True
 
     async def start_notify(self, ch, handler):
@@ -91,22 +95,28 @@ class FakeFitShowClient:
         self.writes.append(data)
         if ch is self.fs_write:
             assert response is False
+            self.fs_write_times.append(time.monotonic())
+            if self.lost:
+                self.lost -= 1
+                return
             cmd, par = data[1], data[2]
             loop = asyncio.get_running_loop()
             if cmd == p.FITSHOW_SYS_CONTROL:  # echo as acknowledgement
-                loop.call_soon(self.emit, self.fs_notify.uuid, fs_frame(cmd, par))
+                loop.call_soon(self.emit, self.fs_notify.uuid, fs_frame(cmd, par, dialect=self.dialect))
             elif cmd == p.FITSHOW_SYS_INFO and par == p.FITSHOW_INFO_SPEED:
-                loop.call_soon(self.emit, self.fs_notify.uuid, fs_frame(0x50, 0x02, 60, 10, 0))
+                loop.call_soon(
+                    self.emit, self.fs_notify.uuid, fs_frame(0x50, 0x02, 60, 10, 0, dialect=self.dialect)
+                )
 
     async def disconnect(self):
         self.is_connected = False
 
 
-async def connect_fake(hass, device, client):
+async def connect_fake(hass, device, client, name="TF-123456"):
     async def fake_establish(*args, **kwargs):
         return client
 
-    device.set_ble_device(SimpleNamespace(address=ADDRESS, name="TF-123456"))
+    device.set_ble_device(SimpleNamespace(address=ADDRESS, name=name))
     with patch("custom_components.treadmill_ble.device.establish_connection", fake_establish):
         await device.async_ensure_connected(force=True)
     await asyncio.sleep(0.01)
@@ -135,6 +145,22 @@ def test_fitshow_status():
     st = p.parse_fitshow_status(b)
     assert st["status"] == "running" and st["speed"] == 3.5 and st["incline_raw"] == -2
     assert st["steps"] == 1234 and st["heart_rate"] == 99 and st["elapsed_time"] == 125
+
+
+def test_fitshow_urevo():
+    """Frames as sent and received by a UREVO SpaceWalk 3S."""
+    assert p.fitshow_dialect("urtm024") is p.fitshow_dialect(None, "URTM024") is p.FITSHOW_UREVO
+    assert p.fitshow_dialect("TF-123456", None) is p.FITSHOW_STANDARD
+    assert p.fitshow_frame(bytes([0x53, 0x03]), p.FITSHOW_UREVO).hex(" ") == "02 53 03 0c 03"
+
+    status = bytes.fromhex("02 51 03 14 0a 15 00 01 00 07 00 00 00 00 00 00 00 d5 03")
+    assert p.fitshow_unframe(status) is None
+    st = p.parse_fitshow_status(p.fitshow_unframe(status, p.FITSHOW_UREVO), p.FITSHOW_UREVO)
+    assert st["status"] == "running" and st["speed"] == 2.0 and st["incline"] == 1.0
+    assert st["elapsed_time"] == 21 and st["distance"] == 10 and st["energy"] == 0.7
+    # the units of other FitShow treadmills are not known
+    st = p.parse_fitshow_status(status)
+    assert st["incline"] == 10 and st["distance"] is None and st["energy"] is None
 
 
 # --- Device logic --------------------------------------------------------------
@@ -203,6 +229,55 @@ async def test_device_command_timeout(hass: HomeAssistant):
         with pytest.raises(TreadmillError) as exc:
             await device.async_stop()
     assert exc.value.translation_key == "no_acknowledgement"
+    await device.async_disconnect()
+
+
+async def test_device_urevo(hass: HomeAssistant):
+    """Sequence as recorded from a UREVO SpaceWalk 3S."""
+    device = TreadmillDevice(hass, ADDRESS, "URTM024", stride_length=0.7, weight=75)
+    client = FakeFitShowClient(p.FITSHOW_UREVO)
+    await connect_fake(hass, device, client, name=None)  # advertisement without a name
+    assert device.speed_range == (1.0, 6.0)
+    # Treadmill Data would stop with the first FitShow frame
+    assert p.TREADMILL_DATA not in client.handlers
+
+    def status(frame):
+        client.emit(client.fs_notify.uuid, bytearray.fromhex(frame))
+
+    # idle or finished: stop would lock the treadmill
+    for no_workout in (
+        "02 51 01 00 00 0e 00 00 00 03 00 00 00 00 00 00 00 39 03",
+        "02 51 00 00 0b 03",
+    ):
+        status(no_workout)
+        await device.async_stop()
+    assert bytes.fromhex("02 53 03 0c 03") not in client.writes
+
+    await device.async_start()
+    assert bytes.fromhex("02 53 01 00 00 00 00 00 00 00 00 0e 03") in client.writes
+    await device.async_stop()  # goes out although the last status frame still said idle
+    assert bytes.fromhex("02 53 03 0c 03") in client.writes
+    status("02 51 03 14 0a 15 00 01 00 07 00 00 00 00 00 00 00 d5 03")
+    assert device.data["speed"] == 2.0 and device.data["incline"] == 1.0
+    assert device.data["distance"] == 10 and device.data["energy"] == 0.7
+    await device.async_set_speed(3)
+    assert bytes.fromhex("02 53 02 1e 0a 27 03") in client.writes
+
+    # pause keeps the workout, start resumes it
+    await device.async_pause()
+    assert bytes.fromhex("02 53 0a 07 03") in client.writes
+    status("02 51 0a 00 00 1b 00 01 00 09 00 00 00 00 00 00 00 da 03")
+    client.writes.clear()
+    await device.async_start()
+    assert bytes.fromhex("02 53 09 06 03") in client.writes
+    assert bytes.fromhex("02 53 01 00 00 00 00 00 00 00 00 0e 03") not in client.writes
+
+    client.lost = 1  # a frame that does not arrive is sent again
+    with patch("custom_components.treadmill_ble.device.FITSHOW_RESEND_INTERVAL", 0.2):
+        await device.async_stop()
+    assert client.writes.count(bytes.fromhex("02 53 03 0c 03")) == 2
+    # frames in quick succession would get lost
+    assert min(b - a for a, b in zip(client.fs_write_times, client.fs_write_times[1:])) >= 0.09
     await device.async_disconnect()
 
 

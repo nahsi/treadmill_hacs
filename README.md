@@ -5,6 +5,8 @@ Custom integration that reads and controls treadmills and walking pads over Blue
 - **FTMS** (Bluetooth Fitness Machine Service): speed, distance, time, incline, calories, heart rate
 - **FitShow** (treadmills with Bluetooth names like `TF…`): start / pause / stop, target speed and the
   **real step count** – these devices usually refuse control via FTMS (`Control Not Permitted`)
+- **UREVO** (`URTM…`, tested with a SpaceWalk 3S): their FitShow dialect, where pause keeps the
+  workout so that it can be resumed – pausing via FTMS ends the workout on these
 - Uses Home Assistant's Bluetooth stack: a local adapter or an ESPHome Bluetooth proxy with
   **active connections** enabled
 
@@ -66,7 +68,7 @@ Bluetooth device in range, so you can pick it manually. Use **↻ Search again**
 | Sensor | Speed, distance, elapsed time, incline, calories, heart rate, cadence | Average speed is disabled by default |
 | Sensor | Steps | Attribute `source`: `treadmill` (reported by the treadmill), `cadence` (from cadence sensor), `estimated` (distance ÷ stride length) |
 | Sensor | Status | `idle`, `starting`, `running`, `paused`, `stopped`, `safety_key`, `error`, `calibrating` |
-| Button | Start, pause, stop | |
+| Button | Start, pause, stop | Start also resumes a paused workout |
 | Number | Target speed | Range is reported by the treadmill; changes only while the belt is running |
 | Switch | Bluetooth connection | Off = release the treadmill for other apps |
 
@@ -83,7 +85,7 @@ The UI is available in English and German.
 - A BLE treadmill usually accepts only **one** connection. While Home Assistant is connected, the
   vendor app can't connect – turn off the *Bluetooth connection* switch to release it.
 - FitShow devices are polled for their status every second; commands are sent one at a time and
-  acknowledged by the treadmill.
+  repeated until the treadmill acknowledges them.
 
 ### Example automation
 

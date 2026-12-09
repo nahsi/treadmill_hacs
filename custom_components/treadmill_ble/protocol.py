@@ -2,10 +2,14 @@
 
 FTMS: Bluetooth SIG "Fitness Machine Service 1.0".
 FitShow: proprietary protocol, as implemented by qdomyos-zwift (src/devices/fitshowtreadmill).
+UREVO: FitShow's own "Treadmill Bluetooth protocol v1.1" with a different checksum, as measured
+on a SpaceWalk 3S (URTM024).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import struct
 from typing import Any
 
@@ -136,11 +140,16 @@ FITSHOW_CONTROL_START = 0x01
 FITSHOW_CONTROL_TARGET = 0x02
 FITSHOW_CONTROL_STOP = 0x03
 FITSHOW_CONTROL_PAUSE = 0x06
+# FitShow 1.1
+FITSHOW_CONTROL_RESUME = 0x09  # ignored unless paused
+FITSHOW_CONTROL_PAUSE_1_1 = 0x0A
 
 FITSHOW_INFO_SPEED = 0x02
 FITSHOW_DATA_SPORT = 0x00
 
+FITSHOW_STATUS_NO_WORKOUT = (0, 1)  # idle, finished
 FITSHOW_STATUS_RUNNING = 3
+FITSHOW_STATUS_PAUSED = 10
 FITSHOW_STATUS = {
     0: "idle",
     1: "stopped",  # workout finished
@@ -156,22 +165,58 @@ FITSHOW_STATUS = {
 STATUS_OPTIONS = sorted({*FITSHOW_STATUS.values(), "unknown"})
 
 
-def fitshow_frame(payload: bytes) -> bytes:
-    """Wrap a payload in a FitShow frame: 0x02 | payload | XOR | 0x03."""
+def _xor(payload: bytes) -> int:
     xor = 0
     for b in payload:
         xor ^= b
-    return bytes([FITSHOW_HEADER, *payload, xor, FITSHOW_FOOTER])
+    return xor
 
 
-def fitshow_unframe(data: bytes) -> bytes | None:
+def _sum_xor_5a(payload: bytes) -> int:
+    return (sum(payload) & 0xFF) ^ 0x5A
+
+
+@dataclass(frozen=True)
+class FitShowDialect:
+    """What a vendor does differently in its flavour of FitShow."""
+
+    checksum: Callable[[bytes], int] = _xor
+    pause: int = FITSHOW_CONTROL_PAUSE
+    resume: int | None = None  # None: a paused workout continues with a regular start
+    incline_scale: int = 1  # raw units per % incline
+    distance_unit: int | None = None  # m per raw unit; None: unknown, distance is not reported
+    energy_scale: int | None = None  # raw units per kcal; None: unknown, energy is not reported
+    ftms_data: bool = True  # False: Treadmill Data stops with the first FitShow frame
+
+
+FITSHOW_STANDARD = FitShowDialect()
+FITSHOW_UREVO = FitShowDialect(
+    checksum=_sum_xor_5a,
+    pause=FITSHOW_CONTROL_PAUSE_1_1,
+    resume=FITSHOW_CONTROL_RESUME,
+    incline_scale=10,
+    distance_unit=10,
+    energy_scale=10,
+    ftms_data=False,
+)
+
+
+def fitshow_dialect(*names: str | None) -> FitShowDialect:
+    """Dialect by Bluetooth name: UREVO treadmills are called `URTM…`."""
+    urevo = any((name or "").upper().startswith("URTM") for name in names)
+    return FITSHOW_UREVO if urevo else FITSHOW_STANDARD
+
+
+def fitshow_frame(payload: bytes, dialect: FitShowDialect = FITSHOW_STANDARD) -> bytes:
+    """Wrap a payload in a FitShow frame: 0x02 | payload | checksum | 0x03."""
+    return bytes([FITSHOW_HEADER, *payload, dialect.checksum(payload), FITSHOW_FOOTER])
+
+
+def fitshow_unframe(data: bytes, dialect: FitShowDialect = FITSHOW_STANDARD) -> bytes | None:
     """Validate a frame and return it, or None if it is invalid."""
     if len(data) < 4 or data[0] != FITSHOW_HEADER or data[-1] != FITSHOW_FOOTER:
         return None
-    xor = 0
-    for b in data[1:-2]:
-        xor ^= b
-    return bytes(data) if xor == data[-2] else None
+    return bytes(data) if dialect.checksum(data[1:-2]) == data[-2] else None
 
 
 def fitshow_start_payload() -> bytes:
@@ -191,16 +236,21 @@ def fitshow_target_payload(speed_kmh: float, incline_raw: int) -> bytes:
     )
 
 
-def parse_fitshow_status(b: bytes) -> dict[str, Any]:
+def parse_fitshow_status(b: bytes, dialect: FitShowDialect = FITSHOW_STANDARD) -> dict[str, Any]:
     """Parse a FitShow status frame (complete frame including header)."""
     par = b[2]
     result: dict[str, Any] = {"code": par, "status": FITSHOW_STATUS.get(par, "unknown")}
     # Workout data only for end/running/stop/pause and a complete frame
     if par in (1, 3, 4, 10) and len(b) >= 16:
+        incline_raw = struct.unpack_from("<b", b, 4)[0]
+        distance, energy = b[7] | b[8] << 8, b[9] | b[10] << 8
         result.update(
             speed=b[3] / 10,
-            incline_raw=struct.unpack_from("<b", b, 4)[0],
+            incline_raw=incline_raw,
+            incline=incline_raw / dialect.incline_scale,
             elapsed_time=b[5] | b[6] << 8,
+            distance=distance * dialect.distance_unit if dialect.distance_unit else None,
+            energy=energy / dialect.energy_scale if dialect.energy_scale else None,
             steps=b[11] | b[12] << 8,
             heart_rate=b[13],
         )

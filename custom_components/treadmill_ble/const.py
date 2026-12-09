@@ -12,6 +12,8 @@ DEFAULT_WEIGHT = 75  # kg – sent to FitShow devices as user profile
 DEFAULT_SPEED_RANGE = (0.5, 6.0)  # km/h, until the treadmill reports its real range
 RECONNECT_INTERVAL = 15  # s between connection attempts
 FITSHOW_POLL_INTERVAL = 1.0  # s
+FITSHOW_FRAME_GAP = 0.1  # s
+FITSHOW_RESEND_INTERVAL = 1.0  # s until an unacknowledged command is sent again
 COMMAND_TIMEOUT = 5.0  # s
 
 # Bluetooth names of treadmills with a FitShow module (see qdomyos-zwift)

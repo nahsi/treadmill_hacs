@@ -19,7 +19,9 @@ from homeassistant.core import HomeAssistant
 from .const import (
     COMMAND_TIMEOUT,
     DEFAULT_SPEED_RANGE,
+    FITSHOW_FRAME_GAP,
     FITSHOW_POLL_INTERVAL,
+    FITSHOW_RESEND_INTERVAL,
     RECONNECT_INTERVAL,
     STEPS_SOURCE_ESTIMATED,
     STEPS_SOURCE_SENSOR,
@@ -28,12 +30,13 @@ from .const import (
 from .protocol import (
     FITSHOW_DATA_SPORT,
     FITSHOW_INFO_SPEED,
+    FITSHOW_STATUS_NO_WORKOUT,
+    FITSHOW_STATUS_PAUSED,
     FITSHOW_STATUS_RUNNING,
     FITSHOW_SYS_CONTROL,
     FITSHOW_SYS_DATA,
     FITSHOW_SYS_INFO,
     FITSHOW_SYS_STATUS,
-    FITSHOW_CONTROL_PAUSE,
     FITSHOW_CONTROL_STOP,
     FITSHOW_VARIANTS,
     FTMS_CONTROL_POINT,
@@ -50,6 +53,7 @@ from .protocol import (
     HR_MEASUREMENT,
     RSC_MEASUREMENT,
     TREADMILL_DATA,
+    fitshow_dialect,
     fitshow_frame,
     fitshow_start_payload,
     fitshow_target_payload,
@@ -114,6 +118,9 @@ class TreadmillDevice:
         # FitShow
         self._fs_write: BleakGATTCharacteristic | None = None
         self._fs_write_response = False
+        self._fs_written = 0.0
+        self._fs_dialect = fitshow_dialect(name)
+        self._fs_status: int | None = None
         self._fs_pending: dict[tuple[int, int], asyncio.Future[bytes]] = {}
         self._fs_incline_raw = 0
 
@@ -143,6 +150,8 @@ class TreadmillDevice:
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         self._ble_device = ble_device
+        # The entry may have been renamed, and an advertisement may come without a name
+        self._fs_dialect = fitshow_dialect(self.name, ble_device.name)
 
     # --- Connection --------------------------------------------------------------
 
@@ -187,7 +196,10 @@ class TreadmillDevice:
         self.controller = None
 
         if (ftms := services.get_service(FTMS_SERVICE)) is not None:
-            await self._async_try_notify(client, ftms.get_characteristic(TREADMILL_DATA), self._on_treadmill_data)
+            if self._fs_dialect.ftms_data:
+                await self._async_try_notify(
+                    client, ftms.get_characteristic(TREADMILL_DATA), self._on_treadmill_data
+                )
             await self._async_try_notify(client, ftms.get_characteristic(FTMS_STATUS), self._on_ftms_status)
             cp = ftms.get_characteristic(FTMS_CONTROL_POINT)
             if await self._async_try_notify(client, cp, self._on_control_point):  # Indications
@@ -254,6 +266,7 @@ class TreadmillDevice:
         self._client = None
         self.controller = None
         self.running = False
+        self._fs_status = None
         if self._poll_task:
             self._poll_task.cancel()
             self._poll_task = None
@@ -290,19 +303,26 @@ class TreadmillDevice:
 
     async def async_start(self) -> None:
         if self.controller == CONTROLLER_FITSHOW:
-            await self._async_fs_command(fitshow_start_payload())
+            resume = self._fs_dialect.resume
+            if resume is not None and self._fs_status == FITSHOW_STATUS_PAUSED:
+                await self._async_fs_command(bytes([FITSHOW_SYS_CONTROL, resume]))
+            else:
+                await self._async_fs_command(fitshow_start_payload())
+            self._fs_status = None  # until the next status frame, so that a stop is not held back
         else:
             await self._async_ftms_command(bytes([FTMS_OP_START_RESUME]))
 
     async def async_stop(self) -> None:
         if self.controller == CONTROLLER_FITSHOW:
-            await self._async_fs_command(bytes([FITSHOW_SYS_CONTROL, FITSHOW_CONTROL_STOP]))
+            # Nothing to stop without a workout – UREVO even locks itself (flashing "E") if told to
+            if self._fs_status not in FITSHOW_STATUS_NO_WORKOUT:
+                await self._async_fs_command(bytes([FITSHOW_SYS_CONTROL, FITSHOW_CONTROL_STOP]))
         else:
             await self._async_ftms_command(bytes([FTMS_OP_STOP_PAUSE, 0x01]))
 
     async def async_pause(self) -> None:
         if self.controller == CONTROLLER_FITSHOW:
-            await self._async_fs_command(bytes([FITSHOW_SYS_CONTROL, FITSHOW_CONTROL_PAUSE]))
+            await self._async_fs_command(bytes([FITSHOW_SYS_CONTROL, self._fs_dialect.pause]))
         else:
             await self._async_ftms_command(bytes([FTMS_OP_STOP_PAUSE, 0x02]))
 
@@ -330,21 +350,26 @@ class TreadmillDevice:
     async def _async_fs_write(self, payload: bytes) -> None:
         assert self._client is not None and self._fs_write is not None
         async with self._write_lock:
+            # UREVO loses frames that reach it less than ~50 ms apart
+            await asyncio.sleep(self._fs_written + FITSHOW_FRAME_GAP - time.monotonic())
             await self._client.write_gatt_char(
-                self._fs_write, fitshow_frame(payload), response=self._fs_write_response
+                self._fs_write, fitshow_frame(payload, self._fs_dialect), response=self._fs_write_response
             )
+            self._fs_written = time.monotonic()
 
     async def _async_fs_command(self, payload: bytes) -> None:
-        """Send a command and wait for its echo (cmd/par) as acknowledgement."""
+        """Send a command until its echo (cmd/par) arrives as acknowledgement."""
         self._require_connection()
         async with self._command_lock:
             key = (payload[0], payload[1])
             fut: asyncio.Future[bytes] = self._hass.loop.create_future()
             self._fs_pending[key] = fut
             try:
-                await self._async_fs_write(payload)
                 async with asyncio.timeout(COMMAND_TIMEOUT):
-                    await fut
+                    while not fut.done():
+                        await self._async_fs_write(payload)
+                        await asyncio.wait([fut], timeout=FITSHOW_RESEND_INTERVAL)
+                await fut
             except TimeoutError as err:
                 raise TreadmillError("no_acknowledgement") from err
             except BleakError as err:
@@ -440,7 +465,7 @@ class TreadmillDevice:
         self._notify()
 
     def _on_fitshow(self, _ch: BleakGATTCharacteristic, data: bytearray) -> None:
-        b = fitshow_unframe(bytes(data))
+        b = fitshow_unframe(bytes(data), self._fs_dialect)
         if b is None:
             return
         cmd, par = b[1], b[2]
@@ -454,7 +479,8 @@ class TreadmillDevice:
                 _LOGGER.debug("%s: speed range %s–%s km/h", self.name, *speed_range)
 
         elif cmd == FITSHOW_SYS_STATUS:
-            st = parse_fitshow_status(b)
+            st = parse_fitshow_status(b, self._fs_dialect)
+            self._fs_status = par
             self.running = par == FITSHOW_STATUS_RUNNING
             self.data["status"] = st["status"]
             if "steps" in st:
@@ -465,8 +491,10 @@ class TreadmillDevice:
                 if not self._has_ftms_data:
                     # Without FTMS, use the FitShow values
                     self.data["speed"] = st["speed"] if self.running else 0.0
-                    self.data["incline"] = float(st["incline_raw"])
+                    self.data["incline"] = st["incline"]
                     self.data["elapsed_time"] = st["elapsed_time"]
+                    self.data["distance"] = st["distance"]
+                    self.data["energy"] = st["energy"]
                     if st["heart_rate"]:
                         self.data["heart_rate"] = st["heart_rate"]
             elif not self._has_ftms_data:
