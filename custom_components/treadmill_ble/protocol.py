@@ -145,6 +145,7 @@ FITSHOW_CONTROL_RESUME = 0x09  # ignored unless paused
 FITSHOW_CONTROL_PAUSE_1_1 = 0x0A
 
 FITSHOW_INFO_SPEED = 0x02
+FITSHOW_INFO_INCLINE = 0x03
 FITSHOW_DATA_SPORT = 0x00
 
 FITSHOW_STATUS_NO_WORKOUT = (0, 1)  # idle, finished
@@ -261,6 +262,15 @@ def parse_fitshow_speed_range(b: bytes) -> tuple[float, float] | None:
     """Reply to info/speed → (min, max) in km/h."""
     if len(b) > 6 and b[3] > 0:
         return b[4] / 10, b[3] / 10
+    return None
+
+
+def parse_fitshow_incline_range(
+    b: bytes, dialect: FitShowDialect = FITSHOW_STANDARD
+) -> tuple[float, float] | None:
+    """Reply to info/incline → (min, max) in %, None without an incline motor."""
+    if len(b) > 6 and b[3] > 0:
+        return struct.unpack_from("<b", b, 4)[0] / dialect.incline_scale, b[3] / dialect.incline_scale
     return None
 
 

@@ -52,6 +52,9 @@
     "number": {
       "target_speed": {
         "default": "mdi:speedometer"
+      },
+      "target_incline": {
+        "default": "mdi:slope-uphill"
       }
     },
     "switch": {

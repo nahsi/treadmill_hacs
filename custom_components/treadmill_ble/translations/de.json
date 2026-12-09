@@ -102,6 +102,9 @@
     "number": {
       "target_speed": {
         "name": "Zielgeschwindigkeit"
+      },
+      "target_incline": {
+        "name": "Zielsteigung"
       }
     },
     "switch": {
@@ -115,7 +118,7 @@
       "message": "Laufband nicht verbunden oder nicht steuerbar"
     },
     "not_running": {
-      "message": "Das Laufband läuft nicht. Starte es, bevor du die Geschwindigkeit änderst"
+      "message": "Das Laufband läuft nicht. Starte es, bevor du Geschwindigkeit oder Steigung änderst"
     },
     "no_acknowledgement": {
       "message": "Das Laufband hat den Befehl nicht bestätigt"
