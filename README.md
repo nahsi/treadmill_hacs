@@ -70,6 +70,7 @@ Bluetooth device in range, so you can pick it manually. Use **↻ Search again**
 | Sensor | Status | `idle`, `starting`, `running`, `paused`, `stopped`, `safety_key`, `error`, `calibrating` |
 | Button | Start, pause, stop | Start also resumes a paused workout |
 | Number | Target speed | Range is reported by the treadmill; changes only while the belt is running |
+| Number | Target incline | FitShow treadmills with an incline motor; range is reported by the treadmill |
 | Switch | Bluetooth connection | Off = release the treadmill for other apps |
 
 **Options:** stride length (for the step estimate, default 0.70 m) and body weight (sent to FitShow devices).

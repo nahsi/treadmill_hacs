@@ -107,6 +107,9 @@ class FakeFitShowClient:
                 loop.call_soon(
                     self.emit, self.fs_notify.uuid, fs_frame(0x50, 0x02, 60, 10, 0, dialect=self.dialect)
                 )
+            elif cmd == p.FITSHOW_SYS_INFO and par == p.FITSHOW_INFO_INCLINE:
+                reply = fs_frame(0x50, 0x03, 9 * self.dialect.incline_scale, 0, 0, dialect=self.dialect)
+                loop.call_soon(self.emit, self.fs_notify.uuid, reply)
 
     async def disconnect(self):
         self.is_connected = False
@@ -161,6 +164,11 @@ def test_fitshow_urevo():
     # the units of other FitShow treadmills are not known
     st = p.parse_fitshow_status(status)
     assert st["incline"] == 10 and st["distance"] is None and st["energy"] is None
+
+    incline = bytes.fromhex("02 50 03 5a 00 5a 5d 03")
+    assert p.parse_fitshow_incline_range(incline, p.FITSHOW_UREVO) == (0.0, 9.0)
+    assert p.parse_fitshow_incline_range(bytes(fs_frame(0x50, 0x03, 15, 0xFD, 0))) == (-3.0, 15.0)
+    assert p.parse_fitshow_incline_range(bytes(fs_frame(0x50, 0x03))) is None  # no incline motor
 
 
 # --- Device logic --------------------------------------------------------------
@@ -262,6 +270,14 @@ async def test_device_urevo(hass: HomeAssistant):
     assert device.data["distance"] == 10 and device.data["energy"] == 0.7
     await device.async_set_speed(3)
     assert bytes.fromhex("02 53 02 1e 0a 27 03") in client.writes
+    assert device.incline_range == (0.0, 9.0)
+    await device.async_set_incline(3)
+    assert bytes.fromhex("02 53 02 1e 1e cb 03") in client.writes
+    await device.async_set_speed(4)  # keeps the incline
+    assert bytes.fromhex("02 53 02 28 1e c1 03") in client.writes
+    status("02 51 03 14 0a 15 00 01 00 07 00 00 00 00 00 00 00 d5 03")  # changed on the remote
+    await device.async_set_incline(12)  # keeps the speed, clamped to the range
+    assert bytes.fromhex("02 53 02 14 5a 99 03") in client.writes
 
     # pause keeps the workout, start resumes it
     await device.async_pause()
@@ -442,6 +458,7 @@ async def test_setup_entities(hass: HomeAssistant):
             return_value=SimpleNamespace(address=ADDRESS, name="TF-123456"),
         ),
         patch("custom_components.treadmill_ble.device.establish_connection", fake_establish),
+        patch("custom_components.treadmill_ble.device.FITSHOW_FRAME_GAP", 0),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=False)
@@ -457,11 +474,16 @@ async def test_setup_entities(hass: HomeAssistant):
     assert states["sensor.tf_123456_status"].state == "running"
     assert states["button.tf_123456_stop"].state != "unavailable"
     assert states["number.tf_123456_target_speed"].attributes["max"] == 6.0
+    assert states["number.tf_123456_target_incline"].attributes["max"] == 9.0
 
     await hass.services.async_call(
         "number", "set_value", {"entity_id": "number.tf_123456_target_speed", "value": 4.2}, blocking=True
     )
     assert p.fitshow_frame(bytes([0x53, 0x02, 42, 0])) in client.writes
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": "number.tf_123456_target_incline", "value": 4}, blocking=True
+    )
+    assert p.fitshow_frame(bytes([0x53, 0x02, 42, 4])) in client.writes
 
     await hass.services.async_call("button", "press", {"entity_id": "button.tf_123456_stop"}, blocking=True)
     assert p.fitshow_frame(bytes([0x53, 0x03])) in client.writes
@@ -473,7 +495,7 @@ async def test_setup_entities(hass: HomeAssistant):
             "number", "set_value", {"entity_id": "number.tf_123456_target_speed", "value": 3}, blocking=True
         )
     assert exc.value.translation_key == "not_running"
-    assert str(exc.value) == "The treadmill is not running. Start it before changing the speed"
+    assert str(exc.value) == "The treadmill is not running. Start it before changing the speed or incline"
     assert p.fitshow_frame(bytes([0x53, 0x03])) in client.writes
 
     # release the connection → entities unavailable, switch stays usable

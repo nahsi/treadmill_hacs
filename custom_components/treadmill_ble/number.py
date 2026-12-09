@@ -1,10 +1,10 @@
-"""Target speed."""
+"""Target speed and incline."""
 
 from __future__ import annotations
 
 from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
-from homeassistant.const import UnitOfSpeed
-from homeassistant.core import HomeAssistant
+from homeassistant.const import PERCENTAGE, UnitOfSpeed
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -17,7 +17,18 @@ from .entity import TreadmillEntity
 async def async_setup_entry(
     hass: HomeAssistant, entry: TreadmillConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    async_add_entities([TreadmillTargetSpeed(entry.runtime_data)])
+    device = entry.runtime_data
+    async_add_entities([TreadmillTargetSpeed(device)])
+
+    @callback
+    def add_incline() -> None:
+        """Only a treadmill that reports an incline range gets the incline number."""
+        if device.incline_range is not None:
+            remove_listener()
+            async_add_entities([TreadmillTargetIncline(device, device.incline_range)])
+
+    remove_listener = device.add_listener(add_incline)
+    entry.async_on_unload(remove_listener)
 
 
 class TreadmillTargetSpeed(TreadmillEntity, NumberEntity):
@@ -53,6 +64,32 @@ class TreadmillTargetSpeed(TreadmillEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         try:
             await self._device.async_set_speed(value)
+        except TreadmillError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key=err.translation_key,
+                translation_placeholders=err.placeholders,
+            ) from err
+
+
+class TreadmillTargetIncline(TreadmillEntity, NumberEntity):
+    """Target incline – the range is reported by the treadmill (FitShow)."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_native_step = 1
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, device: TreadmillDevice, incline_range: tuple[float, float]) -> None:
+        super().__init__(device, "target_incline")
+        self._attr_native_min_value, self._attr_native_max_value = incline_range
+
+    @property
+    def native_value(self) -> float | None:
+        return self._device.data.get("incline")
+
+    async def async_set_native_value(self, value: float) -> None:
+        try:
+            await self._device.async_set_incline(value)
         except TreadmillError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

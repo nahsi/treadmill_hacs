@@ -102,6 +102,9 @@
     "number": {
       "target_speed": {
         "name": "Target speed"
+      },
+      "target_incline": {
+        "name": "Target incline"
       }
     },
     "switch": {
@@ -115,7 +118,7 @@
       "message": "Treadmill is not connected or cannot be controlled"
     },
     "not_running": {
-      "message": "The treadmill is not running. Start it before changing the speed"
+      "message": "The treadmill is not running. Start it before changing the speed or incline"
     },
     "no_acknowledgement": {
       "message": "The treadmill did not acknowledge the command"

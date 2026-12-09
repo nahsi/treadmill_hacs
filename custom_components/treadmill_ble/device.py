@@ -29,6 +29,7 @@ from .const import (
 )
 from .protocol import (
     FITSHOW_DATA_SPORT,
+    FITSHOW_INFO_INCLINE,
     FITSHOW_INFO_SPEED,
     FITSHOW_STATUS_NO_WORKOUT,
     FITSHOW_STATUS_PAUSED,
@@ -59,6 +60,7 @@ from .protocol import (
     fitshow_target_payload,
     fitshow_unframe,
     fitshow_user_payload,
+    parse_fitshow_incline_range,
     parse_fitshow_speed_range,
     parse_fitshow_sport_steps,
     parse_fitshow_status,
@@ -112,6 +114,7 @@ class TreadmillDevice:
         self.enabled = True
         self.controller: str | None = None
         self.speed_range: tuple[float, float] = DEFAULT_SPEED_RANGE
+        self.incline_range: tuple[float, float] | None = None  # None: cannot be inclined
         self.running = False
         self.data: dict[str, Any] = {}
 
@@ -122,6 +125,7 @@ class TreadmillDevice:
         self._fs_dialect = fitshow_dialect(name)
         self._fs_status: int | None = None
         self._fs_pending: dict[tuple[int, int], asyncio.Future[bytes]] = {}
+        self._fs_speed = 0.0
         self._fs_incline_raw = 0
 
         # FTMS
@@ -222,9 +226,10 @@ class TreadmillDevice:
             self._fs_write_response = "write-without-response" not in write_ch.properties
             await client.start_notify(notify_ch, self._on_fitshow)
             self.controller = CONTROLLER_FITSHOW
-            # Init sequence as in qdomyos-zwift: user profile + query speed range
+            # Init sequence as in qdomyos-zwift: user profile + query speed and incline range
             await self._async_fs_write(fitshow_user_payload(self.weight))
             await self._async_fs_write(bytes([FITSHOW_SYS_INFO, FITSHOW_INFO_SPEED]))
+            await self._async_fs_write(bytes([FITSHOW_SYS_INFO, FITSHOW_INFO_INCLINE]))
             self._poll_task = self._hass.async_create_background_task(
                 self._async_fitshow_poll(), f"treadmill_ble poll {self.address}"
             )
@@ -334,12 +339,24 @@ class TreadmillDevice:
             # FitShow ignores targets while the belt is not running (e.g. during the countdown)
             if not self.running:
                 raise TreadmillError("not_running")
+            self._fs_speed = kmh
             await self._async_fs_command(fitshow_target_payload(kmh, self._fs_incline_raw))
         else:
             value = round(kmh * 100)
             await self._async_ftms_command(bytes([FTMS_OP_SET_TARGET_SPEED, value & 0xFF, value >> 8]))
         self.data["target_speed"] = kmh
         self._notify()
+
+    async def async_set_incline(self, percent: float) -> None:
+        """Only for FitShow treadmills that reported an incline range."""
+        self._require_connection()
+        assert self.incline_range is not None
+        if not self.running:
+            raise TreadmillError("not_running")
+        low, high = self.incline_range
+        raw = round(min(high, max(low, percent)) * self._fs_dialect.incline_scale)
+        self._fs_incline_raw = raw
+        await self._async_fs_command(fitshow_target_payload(self._fs_speed, raw))
 
     def _require_connection(self) -> None:
         if not self.connected or self.controller is None:
@@ -478,12 +495,16 @@ class TreadmillDevice:
                 self.speed_range = speed_range
                 _LOGGER.debug("%s: speed range %s–%s km/h", self.name, *speed_range)
 
+        elif cmd == FITSHOW_SYS_INFO and par == FITSHOW_INFO_INCLINE:
+            self.incline_range = parse_fitshow_incline_range(b, self._fs_dialect)
+
         elif cmd == FITSHOW_SYS_STATUS:
             st = parse_fitshow_status(b, self._fs_dialect)
             self._fs_status = par
             self.running = par == FITSHOW_STATUS_RUNNING
             self.data["status"] = st["status"]
             if "steps" in st:
+                self._fs_speed = st["speed"]
                 self._fs_incline_raw = st["incline_raw"]
                 if st["steps"] > 0:
                     self.data["steps"] = st["steps"]
